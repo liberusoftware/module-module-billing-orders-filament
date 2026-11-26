@@ -3,7 +3,7 @@
   "name": "module-billing-orders-filament",
   "display_name": "Billing Orders Filament",
   "description": "Filament 5 adapter for Billing Orders.",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "category": "presentation",
   "provider": "Liberu\\Billing\\Orders\\Filament\\OrdersFilamentServiceProvider",
   "requires": {
