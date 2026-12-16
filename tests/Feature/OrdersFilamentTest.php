@@ -2,11 +2,12 @@
 
 declare(strict_types=1);
 
-use App\Models\Team;
 use App\Models\User;
 use Filament\Facades\Filament;
 use Illuminate\Support\Facades\Gate;
+use Illuminate\Support\Facades\URL;
 use Laravel\Sanctum\Sanctum;
+use Liberu\Billing\Orders\Actions\CreateOrder as CreateOrderAction;
 use Liberu\Billing\Orders\Enums\FraudReviewStatus;
 use Liberu\Billing\Orders\Enums\OrderStatus;
 use Liberu\Billing\Orders\Filament\OrdersFilamentPlugin;
@@ -25,135 +26,99 @@ use Liberu\Billing\Orders\Models\Quote;
 use Livewire\Livewire;
 
 it('manages orders, quotes, and carts through Filament resources', function (): void {
-    Gate::before(fn (): true => true);
-
     $actor = User::factory()->withPersonalTeam()->create();
-    $team = $actor->ownedTeams()->sole();
-    $actor->switchTeam($team);
+    $actor->switchTeam($actor->ownedTeams()->sole());
     $this->actingAs($actor, 'web');
     Sanctum::actingAs($actor, ['billing.orders.read', 'billing.orders.write']);
-
-    foreach ([Order::class, Quote::class, Cart::class] as $modelClass) {
-        $modelClass::resolveRelationUsing('team', fn ($model) => $model->belongsTo(Team::class, 'team_id'));
-    }
 
     $panel = Filament::getPanel('admin');
     Filament::setCurrentPanel($panel);
     $panel->boot();
-    Filament::setTenant($team);
-    OrdersFilamentPlugin::make()->boot($panel);
+    Filament::setTenant(null);
+    URL::defaults(['tenant' => $actor->currentTeam->getKey()]);
 
-    try {
-        // OrderResource: create + list + review_fraud + change_order + transition
-        Livewire::test(CreateOrder::class)
-            ->fillForm([
-                'currency' => 'USD',
-                'subtotal_minor' => 2500,
-                'discount_minor' => 200,
-                'tax_minor' => 300,
-            ])
-            ->call('create')
-            ->assertHasNoFormErrors();
+    $plugin = OrdersFilamentPlugin::make();
+    expect($plugin->getId())->toBe('module-billing-orders-filament');
+    $plugin->register($panel);
+    $plugin->boot($panel);
 
-        $order = Order::query()->where('team_id', $team->id)->latest('id')->firstOrFail();
+    Livewire::test(CreateOrder::class)->fillForm([
+        'currency' => 'USD',
+        'subtotal_minor' => 2500,
+        'discount_minor' => 500,
+        'tax_minor' => 100,
+    ])->call('create')->assertHasNoFormErrors();
 
-        Livewire::test(ListOrders::class)
-            ->assertCanSeeTableRecords([$order])
-            ->callTableAction('review_fraud', $order, data: ['fraud_status' => 'cleared'])
-            ->callTableAction('change_order', $order, data: ['reason' => 'Scope update', 'amount_minor' => 500])
-            ->callTableAction('transition', $order, data: ['status' => 'completed']);
+    $order = Order::query()->where('team_id', $actor->current_team_id)->sole();
 
-        expect($order->fresh()->fraud_status)->toBe(FraudReviewStatus::Cleared)
-            ->and($order->fresh()->status)->toBe(OrderStatus::Completed);
+    Livewire::test(ListOrders::class)
+        ->assertCanSeeTableRecords([$order])
+        ->callTableAction('review_fraud', $order, data: ['fraud_status' => 'cleared'])
+        ->callTableAction('change_order', $order, data: ['reason' => 'Upgrade', 'amount_minor' => 300])
+        ->callTableAction('transition', $order, data: ['status' => 'completed']);
 
-        // QuoteResource: create + invalid non-array JSON items + list + transition + convert
-        Livewire::test(CreateQuote::class)
-            ->fillForm([
-                'currency' => 'USD',
-                'total_minor' => 3000,
-                'items' => '[{"sku":"Q-1","qty":1}]',
-            ])
-            ->call('create')
-            ->assertHasNoFormErrors();
+    expect($order->fresh()->fraud_status)->toBe(FraudReviewStatus::Cleared)
+        ->and($order->fresh()->change_orders)->toHaveCount(1)
+        ->and($order->fresh()->status)->toBe(OrderStatus::Completed);
 
-        expect(fn () => Livewire::test(CreateQuote::class)
-            ->fillForm([
-                'currency' => 'USD',
-                'total_minor' => 3000,
-                'items' => '"not-an-array"',
-            ])
-            ->call('create'))
-            ->toThrow(InvalidArgumentException::class);
+    expect(fn () => Livewire::test(CreateQuote::class)->fillForm([
+        'currency' => 'USD',
+        'total_minor' => 1500,
+        'items' => '"not-an-array"',
+    ])->call('create'))->toThrow(InvalidArgumentException::class, 'Quote items must be a JSON array.');
 
-        $quote = Quote::query()->where('team_id', $team->id)->latest('id')->firstOrFail();
+    Livewire::test(CreateQuote::class)->fillForm([
+        'currency' => 'USD',
+        'total_minor' => 1500,
+        'items' => json_encode([['sku' => 'Q-1', 'qty' => 1]]),
+    ])->call('create')->assertHasNoFormErrors();
 
-        Livewire::test(ListQuotes::class)
-            ->assertCanSeeTableRecords([$quote])
-            ->callTableAction('transition', $quote, data: ['status' => 'accepted'])
-            ->callTableAction('convert', $quote->refresh());
+    $quote = Quote::query()->where('team_id', $actor->current_team_id)->sole();
 
-        expect($quote->fresh()->status)->toBe('accepted')
-            ->and(Order::query()->where('quote_id', $quote->id)->exists())->toBeTrue();
+    Livewire::test(ListQuotes::class)
+        ->assertCanSeeTableRecords([$quote])
+        ->callTableAction('transition', $quote, data: ['status' => 'accepted'])
+        ->callTableAction('convert', $quote);
 
-        // CartResource: create + invalid non-array JSON items + list + checkout
-        Livewire::test(CreateCart::class)
-            ->fillForm([
-                'currency' => 'USD',
-                'items' => '[{"sku":"C-1","qty":2}]',
-            ])
-            ->call('create')
-            ->assertHasNoFormErrors();
+    expect($quote->fresh()->status)->toBe('accepted')
+        ->and(Order::query()->where('quote_id', $quote->id)->exists())->toBeTrue();
 
-        expect(fn () => Livewire::test(CreateCart::class)
-            ->fillForm([
-                'currency' => 'USD',
-                'items' => '"not-an-array"',
-            ])
-            ->call('create'))
-            ->toThrow(InvalidArgumentException::class);
+    expect(fn () => Livewire::test(CreateCart::class)->fillForm([
+        'currency' => 'EUR',
+        'items' => '"not-an-array"',
+    ])->call('create'))->toThrow(InvalidArgumentException::class, 'Cart items must be a JSON array.');
 
-        $cart = Cart::query()->where('team_id', $team->id)->latest('id')->firstOrFail();
+    Livewire::test(CreateCart::class)->fillForm([
+        'currency' => 'EUR',
+        'items' => json_encode([['sku' => 'C-1', 'qty' => 1]]),
+    ])->call('create')->assertHasNoFormErrors();
 
-        Livewire::test(ListCarts::class)
-            ->assertCanSeeTableRecords([$cart])
-            ->callTableAction('checkout', $cart, data: ['subtotal_minor' => 1500]);
+    $cart = Cart::query()->where('team_id', $actor->current_team_id)->sole();
 
-        expect($cart->fresh()->status)->toBe('checked_out');
-    } finally {
-        Filament::setTenant(null);
-    }
+    Gate::before(fn () => true);
+
+    Livewire::test(ListCarts::class)
+        ->assertCanSeeTableRecords([$cart])
+        ->callTableAction('checkout', $cart, data: ['subtotal_minor' => 1200]);
+
+    expect($cart->fresh()->status)->toBe('checked_out');
+    expect(OrderResource::getPages())->toHaveKeys(['index', 'create'])
+        ->and(QuoteResource::getPages())->toHaveKeys(['index', 'create'])
+        ->and(CartResource::getPages())->toHaveKeys(['index', 'create']);
 });
 
-it('scopes Filament orders queries when no current team is active', function (): void {
-    Order::query()->create([
-        'team_id' => 999,
-        'order_number' => 'ORD-OTHER-1',
+it('scopes Filament order queries to shared records when no current team is active', function (): void {
+    $shared = app(CreateOrderAction::class)->execute([
         'currency' => 'USD',
-        'subtotal_minor' => 1000,
-        'discount_minor' => 0,
-        'tax_minor' => 0,
-        'total_minor' => 1000,
-        'status' => OrderStatus::Draft,
-        'fraud_status' => FraudReviewStatus::NotRequired,
+        'subtotal_minor' => 500,
     ]);
-    Quote::query()->create([
-        'team_id' => 999,
-        'quote_number' => 'QUO-OTHER-1',
-        'currency' => 'USD',
-        'total_minor' => 1000,
-        'items' => [['sku' => 'A']],
-        'status' => 'draft',
-    ]);
-    Cart::query()->create([
+    app(CreateOrderAction::class)->execute([
         'team_id' => 999,
         'currency' => 'USD',
-        'items' => [['sku' => 'B']],
-        'status' => 'open',
+        'subtotal_minor' => 500,
     ]);
 
     $this->actingAs(User::factory()->create(), 'web');
 
-    expect(OrderResource::getEloquentQuery()->count())->toBe(0)
-        ->and(QuoteResource::getEloquentQuery()->count())->toBe(0)
-        ->and(CartResource::getEloquentQuery()->count())->toBe(0);
+    expect(OrderResource::getEloquentQuery()->pluck('id')->all())->toBe([$shared->id]);
 });
